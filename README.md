@@ -56,6 +56,21 @@ for result in results:
     print(result.celltype, result.ne)
 ```
 
+For polytomies that are sufficiently pure, choose whether to discard or
+preserve their minority branches:
+
+```python
+discarded = calculate_tca(
+    tree, purity_threshold=0.9, minority_policy="discard"
+)
+preserved = calculate_tca(
+    tree, purity_threshold=0.9, minority_policy="preserve"
+)
+```
+
+`discard` absorbs minority branches into the dominant clade, while `preserve`
+keeps them as separate MRFAs.
+
 If cell types are stored separately, annotate the leaves first:
 
 ```python
@@ -69,9 +84,9 @@ results = calculate_tca(tree)
 
 ## Main functions
 
-- `calculate_tca(tree, strict=True)`: return TCA results sorted by cell type.
-- `analyze(tree, strict=True, annotate=False)`: return both TCA results and MRFA nodes.
-- `find_mrfas(tree, strict=True)`: return the most recent fixed ancestors.
+- `calculate_tca(tree, strict=True, purity_threshold=1.0, minority_policy="discard")`: return TCA results sorted by cell type.
+- `analyze(tree, strict=True, annotate=False, purity_threshold=1.0, minority_policy="discard")`: return both TCA results and MRFA nodes.
+- `find_mrfas(tree, strict=True, purity_threshold=1.0, minority_policy="discard")`: return the most recent fixed ancestors.
 - `read_newick(source)`: read a Newick string, path, or text stream.
 - `load_tree(source, celltypes, strict=True)`: read and annotate a tree.
 - `to_dataframe(results)`: convert results to a pandas DataFrame.

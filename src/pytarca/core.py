@@ -9,11 +9,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from math import isfinite
+from numbers import Real
 from typing import Any, DefaultDict, Iterator, Sequence
 
 
 Node = Any
 State = tuple[bool, str | None, int]
+PurityState = tuple[bool, str | None, int, dict[str, int]]
 _MISSING = object()
 
 
@@ -91,6 +94,55 @@ class _Frame:
         # retained only until this frame is finalized, when they become MRFA
         # output or are discarded for a fixed parent.
         self.fixed_children: list[tuple[Node, str, int]] = []
+
+
+class _PurityFrame:
+    """A post-order frame carrying sparse typed-leaf counts."""
+
+    __slots__ = (
+        "node",
+        "children",
+        "next_child",
+        "all_fixed",
+        "fixed_children",
+        "type_counts",
+    )
+
+    def __init__(self, node: Node) -> None:
+        self.node = node
+        self.children = _children(node)
+        self.next_child = 0
+        self.all_fixed = True
+        self.fixed_children: list[tuple[Node, str, int]] = []
+        self.type_counts: dict[str, int] = {}
+
+
+def _validate_purity_threshold(value: Any) -> float:
+    """Validate and normalize a purity threshold."""
+
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(
+            "purity_threshold must be a real number with 0.5 < value <= 1.0"
+        )
+    try:
+        threshold = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(
+            "purity_threshold must be a real number with 0.5 < value <= 1.0"
+        ) from exc
+    if not isfinite(threshold) or not 0.5 < threshold <= 1.0:
+        raise ValueError(
+            "purity_threshold must be a real number with 0.5 < value <= 1.0"
+        )
+    return threshold
+
+
+def _validate_minority_policy(value: Any) -> str:
+    """Validate the strategy used for non-dominant fixed children."""
+
+    if not isinstance(value, str) or value not in {"discard", "preserve"}:
+        raise ValueError("minority_policy must be 'discard' or 'preserve'")
+    return value
 
 
 def _get_root(tree_or_root: Any) -> Node:
@@ -281,8 +333,144 @@ def _analyze_streaming(
     )
 
 
+def _record_mrfa(
+    mrfas: list[MRFA],
+    observed_pairs: DefaultDict[str, int],
+    total_leaves: DefaultDict[str, int],
+    node: Node,
+    celltype: str,
+    n_leaves: int,
+) -> None:
+    """Append one MRFA and update its aggregate TCA counts."""
+
+    mrfas.append(MRFA(node, celltype, n_leaves))
+    observed_pairs[celltype] += n_leaves * (n_leaves - 1) // 2
+    total_leaves[celltype] += n_leaves
+
+
+def _consume_purity_child(
+    parent: _PurityFrame, child: Node, state: PurityState
+) -> None:
+    """Merge a child purity state into its still-open parent frame."""
+
+    fixed, celltype, n_leaves, type_counts = state
+    for child_type, child_count in type_counts.items():
+        parent.type_counts[child_type] = (
+            parent.type_counts.get(child_type, 0) + child_count
+        )
+    if not fixed:
+        # A non-fixed child is a permanent barrier: no ancestor may become
+        # fixed by considering only the typed leaves that happen to remain.
+        parent.all_fixed = False
+        return
+    assert celltype is not None
+    parent.fixed_children.append((child, celltype, n_leaves))
+
+
+def _analyze_purity(
+    tree: Any,
+    *,
+    strict: bool = True,
+    annotate: bool = False,
+    purity_threshold: float = 1.0,
+    minority_policy: str = "discard",
+) -> TCAAnalysis:
+    """Analyze purity-aware fixed clades with an iterative post-order pass.
+
+    Unlike the production exact path, each frame carries all valid typed-leaf
+    counts below it.  A node can become fixed only when every direct child is
+    fixed and its dominant type reaches ``purity_threshold``.  Non-fixed
+    states remain barriers when they are passed to ancestors.
+    """
+
+    threshold = _validate_purity_threshold(purity_threshold)
+    policy = _validate_minority_policy(minority_policy)
+    root = _get_root(tree)
+    mrfas: list[MRFA] = []
+    observed_pairs: DefaultDict[str, int] = defaultdict(int)
+    total_leaves: DefaultDict[str, int] = defaultdict(int)
+
+    stack: list[_PurityFrame] = [_PurityFrame(root)]
+    while stack:
+        frame = stack[-1]
+        if frame.next_child < len(frame.children):
+            child = frame.children[frame.next_child]
+            frame.next_child += 1
+            stack.append(_PurityFrame(child))
+            continue
+
+        stack.pop()
+        if not frame.children:
+            fixed, celltype, n_leaves = _leaf_state(frame.node, strict)
+            type_counts: dict[str, int] = {}
+            if fixed:
+                assert celltype is not None
+                type_counts[celltype] = 1
+            state: PurityState = fixed, celltype, n_leaves, type_counts
+        else:
+            type_counts = dict(frame.type_counts)
+            if frame.all_fixed and type_counts:
+                dominant_type, dominant_count = max(
+                    type_counts.items(), key=lambda item: item[1]
+                )
+                total_typed = sum(type_counts.values())
+                if dominant_count / total_typed >= threshold:
+                    state = True, dominant_type, dominant_count, type_counts
+                    if policy == "preserve":
+                        for child, child_type, child_n_leaves in (
+                            frame.fixed_children
+                        ):
+                            if child_type != dominant_type:
+                                _record_mrfa(
+                                    mrfas,
+                                    observed_pairs,
+                                    total_leaves,
+                                    child,
+                                    child_type,
+                                    child_n_leaves,
+                                )
+                else:
+                    state = False, None, 0, type_counts
+                    for child, child_type, child_n_leaves in frame.fixed_children:
+                        _record_mrfa(
+                            mrfas,
+                            observed_pairs,
+                            total_leaves,
+                            child,
+                            child_type,
+                            child_n_leaves,
+                        )
+            else:
+                state = False, None, 0, type_counts
+                for child, child_type, child_n_leaves in frame.fixed_children:
+                    _record_mrfa(
+                        mrfas,
+                        observed_pairs,
+                        total_leaves,
+                        child,
+                        child_type,
+                        child_n_leaves,
+                    )
+
+        if annotate:
+            _set_annotation(frame.node, (state[0], state[1], state[2]))
+
+        if stack:
+            _consume_purity_child(stack[-1], frame.node, state)
+
+    return TCAAnalysis(
+        results=_make_results(dict(observed_pairs), dict(total_leaves)),
+        mrfas=tuple(mrfas),
+    )
+
+
 def analyze(
-    tree: Any, *, strict: bool = True, annotate: bool = False
+    tree: Any,
+    *,
+    strict: bool = True,
+    annotate: bool = False,
+    purity_threshold: float = 1.0,
+    minority_policy: str = "discard",
 ) -> TCAAnalysis:
     """Analyze a tree with targeting coalescent analysis.
 
@@ -292,19 +480,53 @@ def analyze(
     unresolved branches that do not contribute to the result.
     """
 
-    return _analyze_streaming(tree, strict=strict, annotate=annotate)
+    threshold = _validate_purity_threshold(purity_threshold)
+    policy = _validate_minority_policy(minority_policy)
+    if threshold == 1.0:
+        # Keep the established exact implementation as the default execution
+        # path; purity bookkeeping is only needed for relaxed thresholds.
+        return _analyze_streaming(tree, strict=strict, annotate=annotate)
+    return _analyze_purity(
+        tree,
+        strict=strict,
+        annotate=annotate,
+        purity_threshold=threshold,
+        minority_policy=policy,
+    )
 
 
-def find_mrfas(tree: Any, *, strict: bool = True) -> tuple[MRFA, ...]:
+def find_mrfas(
+    tree: Any,
+    *,
+    strict: bool = True,
+    purity_threshold: float = 1.0,
+    minority_policy: str = "discard",
+) -> tuple[MRFA, ...]:
     """Return MRFAs in their post-order discovery order."""
 
-    return analyze(tree, strict=strict).mrfas
+    return analyze(
+        tree,
+        strict=strict,
+        purity_threshold=purity_threshold,
+        minority_policy=minority_policy,
+    ).mrfas
 
 
-def calculate_tca(tree: Any, *, strict: bool = True) -> tuple[TCAResult, ...]:
+def calculate_tca(
+    tree: Any,
+    *,
+    strict: bool = True,
+    purity_threshold: float = 1.0,
+    minority_policy: str = "discard",
+) -> tuple[TCAResult, ...]:
     """Calculate one result for each cell type, sorted by cell type."""
 
-    return analyze(tree, strict=strict).results
+    return analyze(
+        tree,
+        strict=strict,
+        purity_threshold=purity_threshold,
+        minority_policy=minority_policy,
+    ).results
 
 
 # Preserve the spelling used by the original project without adding a second
